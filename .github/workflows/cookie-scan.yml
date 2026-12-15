@@ -7,6 +7,11 @@ on:
         description: 'Production URLs, one per line.'
         required: true
         type: string
+      exclude:
+        description: 'Pieces of text, one per line. Pages with one of them in the URL are skipped.'
+        required: false
+        type: string
+        default: ''
       concurrency:
         description: 'Pages open at the same time.'
         required: false
@@ -71,6 +76,7 @@ jobs:
         id: scan
         env:
           SITES: ${{ inputs.sites }}
+          EXCLUDE: ${{ inputs.exclude }}
           CONCURRENCY: ${{ inputs.concurrency }}
           OUT: ${{ github.workspace }}/site/${{ steps.theme.outputs.dir }}/cookie-scans
         run: |

@@ -84,6 +84,8 @@ jobs:
     secrets: inherit
 ```
 
+Use `exclude` to skip pages by a piece of text in their URL, one per line (`/afdeling/`).
+
 Set `auto-merge: false` to leave the pull request open, for example for the first run on a site. A merged pull request starts the deploy of the site. The run goes red when a site could not be scanned well; its file then stays as it was.
 
 ## About us
