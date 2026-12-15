@@ -1,0 +1,128 @@
+name: Cookiescan
+
+on:
+  workflow_call:
+    inputs:
+      sites:
+        description: 'Production URLs, one per line.'
+        required: true
+        type: string
+      concurrency:
+        description: 'Pages open at the same time.'
+        required: false
+        type: number
+        default: 5
+      auto-merge:
+        description: 'Set to false to leave the pull request open.'
+        required: false
+        type: boolean
+        default: true
+      scanner-ref:
+        description: 'Branch or tag of plugin-yard-cookie-banner.'
+        required: false
+        type: string
+        default: 'main'
+
+concurrency:
+  group: cookie-scan-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cookie-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: site
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: yardinternet/plugin-yard-cookie-banner
+          ref: ${{ inputs.scanner-ref }}
+          path: plugin
+          token: ${{ secrets.YARD_BOT_PAT }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: plugin/.nvmrc
+
+      - name: Install scanner
+        working-directory: plugin/scanner
+        run: npm ci && npx playwright install --with-deps chromium
+
+      - name: Find main theme
+        id: theme
+        working-directory: site
+        run: |
+          for dir in web/app/themes/sage htdocs/wp-content/themes/theme-fusion; do
+            if [ -d "$dir" ]; then echo "dir=$dir" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          echo "::error::Geen thema sage of theme-fusion gevonden."
+          exit 1
+
+      - name: Scan
+        id: scan
+        env:
+          SITES: ${{ inputs.sites }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          OUT: ${{ github.workspace }}/site/${{ steps.theme.outputs.dir }}/cookie-scans
+        run: |
+          code=0
+          node plugin/scanner/scan.mjs --out "$OUT" --concurrency "$CONCURRENCY" --changes "$RUNNER_TEMP/changes.md" || code=$?
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
+          echo "doubtful=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$OUT"
+          cd site
+          git add -A -- "$OUT"
+          echo "changed=$(git diff --cached --quiet && echo false || echo true)" >> "$GITHUB_OUTPUT"
+
+      - name: Import GPG key
+        if: steps.scan.outputs.changed == 'true'
+        uses: crazy-max/ghaction-import-gpg@v6
+        with:
+          workdir: site
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          git_commit_gpgsign: true
+          git_user_signingkey: true
+
+      - name: Open pull request
+        if: steps.scan.outputs.changed == 'true'
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ secrets.YARD_BOT_PAT }}
+          AUTO_MERGE: ${{ inputs.auto-merge }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh auth setup-git
+          git switch -c cookiescan/update
+          git commit -m 'chore: cookiescan bijgewerkt'
+          git push --force origin cookiescan/update
+          gh label create cookiescan --force --description 'Automatische cookiescan'
+          printf '\n[Bekijk de scan](%s)\n' "$RUN_URL" >> "$RUNNER_TEMP/changes.md"
+          url=$(gh pr list --head cookiescan/update --state open --json url --jq '.[0].url // empty')
+          if [ -n "$url" ]; then
+            gh pr edit "$url" --body-file "$RUNNER_TEMP/changes.md"
+          else
+            url=$(gh pr create --title 'Cookiescan bijgewerkt' --body-file "$RUNNER_TEMP/changes.md" --label cookiescan --head cookiescan/update)
+          fi
+          if [ "$AUTO_MERGE" != 'true' ]; then exit 0; fi
+          # GitHub needs a moment before a new pull request can be merged.
+          for attempt in 1 2 3; do
+            if gh pr merge "$url" --admin --rebase --delete-branch; then exit 0; fi
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Report doubtful sites
+        if: steps.scan.outputs.doubtful == 'true'
+        run: |
+          echo "::error::Een of meer sites konden niet goed gescand worden, zie de samenvatting."
+          exit 1
