@@ -111,7 +111,10 @@ jobs:
           if [ -n "$url" ]; then
             gh pr edit "$url" --body-file "$RUNNER_TEMP/changes.md"
           else
-            url=$(gh pr create --title 'Cookiescan bijgewerkt' --body-file "$RUNNER_TEMP/changes.md" --label cookiescan --head cookiescan/update)
+            draft=()
+            # A pull request that waits for a person does not ask the team for a review by itself.
+            if [ "$AUTO_MERGE" != 'true' ]; then draft=(--draft); fi
+            url=$(gh pr create "${draft[@]}" --title 'Cookiescan bijgewerkt' --body-file "$RUNNER_TEMP/changes.md" --label cookiescan --head cookiescan/update)
           fi
           if [ "$AUTO_MERGE" != 'true' ]; then exit 0; fi
           # GitHub needs a moment before a new pull request can be merged.
