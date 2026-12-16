@@ -137,6 +137,8 @@ jobs:
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           # A user without sudo: what breaks out of the browser cannot reach the runner, its tokens or the next steps.
           sudo useradd --create-home scan
+          # Everyone may write to the programs on a GitHub runner, and the lines below the scan run some of them.
+          sudo find /usr/local /opt -xdev ! -type l -perm -o+w -exec chmod o-w {} +
           sudo install -d -o scan -m 755 /srv/cookie-scan/output /srv/cookie-scan/cookie-scans
           find input/cookie-scans -type f -exec sudo install -o scan -m 644 {} /srv/cookie-scan/cookie-scans/ \;
           code=0
