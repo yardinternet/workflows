@@ -27,30 +27,43 @@ on:
         required: false
         type: string
         default: 'main'
+    secrets:
+      YARD_BOT_PAT:
+        description: 'Fetches the scanner and opens and merges the pull request.'
+        required: true
+      GPG_PRIVATE_KEY:
+        description: 'Signs the commit.'
+        required: true
+      GPG_PASSPHRASE:
+        required: true
 
 concurrency:
   group: cookie-scan-${{ github.repository }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
+
+# A cache written here would be restored by the deploy of the site, in a job with its secrets.
+cache-mode: none
 
 jobs:
-  # The scan opens pages with scripts of strangers. It runs in a job of its own without secrets, so a script that
-  # breaks out of the browser finds none. The plugin repository is private, which is why another job fetches the scanner.
+  # The scan opens pages with scripts of strangers, so it gets no secrets and no access to the repository.
+  # This job hands it all it needs.
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     outputs:
       theme-dir: ${{ steps.theme.outputs.dir }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           path: site
           persist-credentials: false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: yardinternet/plugin-yard-cookie-banner
           ref: ${{ inputs.scanner-ref }}
@@ -68,13 +81,19 @@ jobs:
           echo "::error::Geen thema sage of theme-fusion gevonden."
           exit 1
 
-      - uses: actions/upload-artifact@v4
+      - name: Collect scanner and current scan files
+        env:
+          SCANS: site/${{ steps.theme.outputs.dir }}/cookie-scans
+        run: |
+          mkdir -p input/plugin/resources/catalogue input/cookie-scans
+          cp -R plugin/.nvmrc plugin/scanner input/plugin/
+          cp plugin/resources/catalogue/services.json input/plugin/resources/catalogue/
+          if [ -d "$SCANS" ]; then find "$SCANS" -maxdepth 1 -type f -name '*.json' -exec cp {} input/cookie-scans/ \;; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cookie-scanner
-          path: |
-            plugin/.nvmrc
-            plugin/scanner
-            plugin/resources/catalogue/services.json
+          name: cookie-scan-input
+          path: input
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
@@ -83,27 +102,29 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions: {}
     outputs:
       doubtful: ${{ steps.scan.outputs.doubtful }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
-          path: site
-          persist-credentials: false
+          name: cookie-scan-input
+          path: input
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          name: cookie-scanner
-          path: plugin
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: plugin/.nvmrc
+          node-version-file: input/plugin/.nvmrc
+          package-manager-cache: false
 
       - name: Install scanner
-        working-directory: plugin/scanner
-        run: npm ci && npx playwright install --with-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /srv/cookie-scan/browsers
+        run: |
+          sudo install -d -o "$USER" -m 755 /srv/cookie-scan
+          cp -R input/plugin /srv/cookie-scan/
+          cd /srv/cookie-scan/plugin/scanner
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
 
       - name: Scan
         id: scan
@@ -111,20 +132,31 @@ jobs:
           SITES: ${{ inputs.sites }}
           EXCLUDE: ${{ inputs.exclude }}
           CONCURRENCY: ${{ inputs.concurrency }}
-          OUT: ${{ github.workspace }}/site/${{ needs.prepare.outputs.theme-dir }}/cookie-scans
-          RESULT: ${{ github.workspace }}/result
         run: |
-          mkdir -p "$RESULT/cookie-scans"
-          touch "$RESULT/changes.md"
+          # Ubuntu blocks the sandbox of Chromium without this.
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          # A user without sudo: what breaks out of the browser cannot reach the runner, its tokens or the next steps.
+          sudo useradd --create-home scan
+          sudo install -d -o scan -m 755 /srv/cookie-scan/output /srv/cookie-scan/cookie-scans
+          find input/cookie-scans -type f -exec sudo install -o scan -m 644 {} /srv/cookie-scan/cookie-scans/ \;
           code=0
-          node plugin/scanner/scan.mjs --out "$OUT" --concurrency "$CONCURRENCY" --changes "$RESULT/changes.md" || code=$?
+          sudo -u scan env --chdir=/home/scan HOME=/home/scan PLAYWRIGHT_BROWSERS_PATH=/srv/cookie-scan/browsers \
+            SITES="$SITES" EXCLUDE="$EXCLUDE" GITHUB_STEP_SUMMARY=/srv/cookie-scan/output/summary.md \
+            "$(command -v node)" /srv/cookie-scan/plugin/scanner/scan.mjs --out /srv/cookie-scan/cookie-scans \
+            --concurrency "$CONCURRENCY" --changes /srv/cookie-scan/output/changes.md || code=$?
+          sudo pkill -KILL -u scan || true
+          # Never through a link: the user of the scan could point one at a file of the runner.
+          take() { if [ -f "$1" ] && [ ! -L "$1" ]; then cat "$1"; fi; }
+          take /srv/cookie-scan/output/summary.md >> "$GITHUB_STEP_SUMMARY"
           if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
           echo "doubtful=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          find "$OUT" -maxdepth 1 -type f -name '*.json' -exec cp {} "$RESULT/cookie-scans/" \;
+          mkdir -p result/cookie-scans
+          take /srv/cookie-scan/output/changes.md > result/changes.md
+          find /srv/cookie-scan/cookie-scans -maxdepth 1 -type f -name '*.json' -exec cp {} result/cookie-scans/ \;
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cookie-scans
+          name: cookie-scan-result
           path: result
           if-no-files-found: error
           retention-days: 1
@@ -133,33 +165,75 @@ jobs:
     needs: [prepare, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      # Not unpacked: a path in the archive could lead out of the folder, over the git config for example.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cookie-scans
+          name: cookie-scan-result
           path: ${{ runner.temp }}/result
+          skip-decompress: true
 
+      # Nothing but scan files: the folder is public on the site, and a PHP file in it would run there.
       - name: Take over scan files
-        id: files
         env:
           OUT: ${{ needs.prepare.outputs.theme-dir }}/cookie-scans
           RESULT: ${{ runner.temp }}/result
+          CHANGES: ${{ runner.temp }}/changes.md
+        shell: python3 -I {0}
         run: |
-          mkdir -p "$OUT" "$RESULT/cookie-scans"
-          find "$OUT" -maxdepth 1 -type f -name '*.json' -delete
-          # Nothing but JSON: the folder is public on the site, and a PHP file in it would run there.
-          find "$RESULT/cookie-scans" -maxdepth 1 -type f -name '*.json' -exec cp {} "$OUT/" \;
+          import json, os, pathlib, re, sys, zipfile
+
+          MAX_BYTES = 1_000_000
+          MAX_BODY = 60_000
+
+          out = pathlib.Path(os.environ['OUT'])
+          out.mkdir(parents=True, exist_ok=True)
+          [archive] = [path for path in pathlib.Path(os.environ['RESULT']).rglob('*') if path.is_file()]
+          names = set()
+          changes = ''
+
+          with zipfile.ZipFile(archive) as files:
+              for info in files.infolist():
+                  if info.file_size > MAX_BYTES:
+                      sys.exit(f'::error::Bestand uit de scan is te groot: {info.file_size} bytes')
+                  if info.filename == 'changes.md':
+                      changes = files.read(info).decode('utf-8', 'replace')[:MAX_BODY]
+                      continue
+                  match = re.fullmatch(r'cookie-scans/([a-z0-9][a-z0-9._-]*\.json)', info.filename)
+                  if not match:
+                      continue
+                  names.add(match[1])
+                  content = files.read(info)
+                  try:
+                      scan = json.loads(content)
+                  except ValueError:
+                      continue
+                  if isinstance(scan, dict) and scan.get('schema') == 1:
+                      (out / match[1]).write_bytes(content)
+
+          for old in out.glob('*.json'):
+              if old.name not in names:
+                  old.unlink()
+          pathlib.Path(os.environ['CHANGES']).write_text(changes, 'utf-8')
+
+      - name: Look for changes
+        id: files
+        env:
+          OUT: ${{ needs.prepare.outputs.theme-dir }}/cookie-scans
+        run: |
           git add -A -- "$OUT"
           echo "changed=$(git diff --cached --quiet && echo false || echo true)" >> "$GITHUB_OUTPUT"
 
       - name: Import GPG key
         if: steps.files.outputs.changed == 'true'
-        uses: crazy-max/ghaction-import-gpg@v6
+        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -171,7 +245,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.YARD_BOT_PAT }}
           AUTO_MERGE: ${{ inputs.auto-merge }}
-          CHANGES: ${{ runner.temp }}/result/changes.md
+          CHANGES: ${{ runner.temp }}/changes.md
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh auth setup-git
@@ -180,7 +254,8 @@ jobs:
           git push --force origin cookiescan/update
           gh label create cookiescan --force --color 188987 --description 'Automatische cookiescan'
           printf '\n[Bekijk de scan](%s)\n' "$RUN_URL" >> "$CHANGES"
-          url=$(gh pr list --head cookiescan/update --state open --json url --jq '.[0].url // empty')
+          # Not one of a fork: its branch can have the same name.
+          url=$(gh pr list --head cookiescan/update --state open --json url,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].url // empty')
           if [ -n "$url" ]; then
             gh pr edit "$url" --body-file "$CHANGES"
           else
@@ -194,7 +269,8 @@ jobs:
           gh pr ready "$url"
           # GitHub needs a moment before a new pull request can be merged.
           for attempt in 1 2 3; do
-            if gh pr merge "$url" --admin --rebase --delete-branch; then exit 0; fi
+            # Only the commit of this run, not what someone pushed to the branch in the meantime.
+            if gh pr merge "$url" --admin --rebase --delete-branch --match-head-commit "$(git rev-parse HEAD)"; then exit 0; fi
             sleep $((attempt * 10))
           done
           exit 1
@@ -205,7 +281,7 @@ jobs:
           GH_TOKEN: ${{ secrets.YARD_BOT_PAT }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          url=$(gh pr list --head cookiescan/update --state open --json url --jq '.[0].url // empty')
+          url=$(gh pr list --head cookiescan/update --state open --json url,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].url // empty')
           if [ -z "$url" ]; then exit 0; fi
           gh pr close "$url" --delete-branch --comment "De [nieuwste scan]($RUN_URL) is gelijk aan de standaardbranch, dus deze wijziging is niet meer nodig."
 

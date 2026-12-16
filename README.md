@@ -81,8 +81,13 @@ jobs:
       sites: |
         https://www.example.nl
         https://www.example.nl/subsite
-    secrets: inherit
+    secrets:
+      YARD_BOT_PAT: ${{ secrets.YARD_BOT_PAT }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
 ```
+
+Pass these three secrets by name and not with `secrets: inherit`, which gives the workflow every secret of the repository. The job that opens the sites gets none of them.
 
 Use `exclude` to skip pages by a piece of text in their URL, one per line (`/afdeling/`).
 
