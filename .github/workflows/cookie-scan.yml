@@ -133,18 +133,19 @@ jobs:
           EXCLUDE: ${{ inputs.exclude }}
           CONCURRENCY: ${{ inputs.concurrency }}
         run: |
+          node=$(command -v node)
+          # Everyone may write to /usr/local/bin on a GitHub runner, and this step runs more programs after the scan.
+          PATH=/usr/sbin:/usr/bin:/sbin:/bin
           # Ubuntu blocks the sandbox of Chromium without this.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           # A user without sudo: what breaks out of the browser cannot reach the runner, its tokens or the next steps.
           sudo useradd --create-home scan
-          # Everyone may write to the programs on a GitHub runner, and the lines below the scan run some of them.
-          sudo find /usr/local /opt -xdev ! -type l -perm -o+w -exec chmod o-w {} +
           sudo install -d -o scan -m 755 /srv/cookie-scan/output /srv/cookie-scan/cookie-scans
           find input/cookie-scans -type f -exec sudo install -o scan -m 644 {} /srv/cookie-scan/cookie-scans/ \;
           code=0
           sudo -u scan env --chdir=/home/scan HOME=/home/scan PLAYWRIGHT_BROWSERS_PATH=/srv/cookie-scan/browsers \
             SITES="$SITES" EXCLUDE="$EXCLUDE" GITHUB_STEP_SUMMARY=/srv/cookie-scan/output/summary.md \
-            "$(command -v node)" /srv/cookie-scan/plugin/scanner/scan.mjs --out /srv/cookie-scan/cookie-scans \
+            "$node" /srv/cookie-scan/plugin/scanner/scan.mjs --out /srv/cookie-scan/cookie-scans \
             --concurrency "$CONCURRENCY" --changes /srv/cookie-scan/output/changes.md || code=$?
           sudo pkill -KILL -u scan || true
           # Never through a link: the user of the scan could point one at a file of the runner.
