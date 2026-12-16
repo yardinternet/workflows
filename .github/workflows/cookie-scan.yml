@@ -36,9 +36,13 @@ permissions:
   contents: read
 
 jobs:
-  cookie-scan:
+  # The scan opens pages with scripts of strangers. It runs in a job of its own without secrets, so a script that
+  # breaks out of the browser finds none. The plugin repository is private, which is why another job fetches the scanner.
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 10
+    outputs:
+      theme-dir: ${{ steps.theme.outputs.dir }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,14 +58,6 @@ jobs:
           token: ${{ secrets.YARD_BOT_PAT }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: plugin/.nvmrc
-
-      - name: Install scanner
-        working-directory: plugin/scanner
-        run: npm ci && npx playwright install --with-deps chromium
-
       - name: Find main theme
         id: theme
         working-directory: site
@@ -72,57 +68,130 @@ jobs:
           echo "::error::Geen thema sage of theme-fusion gevonden."
           exit 1
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cookie-scanner
+          path: |
+            plugin/.nvmrc
+            plugin/scanner
+            plugin/resources/catalogue/services.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  scan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      doubtful: ${{ steps.scan.outputs.doubtful }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: site
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cookie-scanner
+          path: plugin
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: plugin/.nvmrc
+
+      - name: Install scanner
+        working-directory: plugin/scanner
+        run: npm ci && npx playwright install --with-deps chromium
+
       - name: Scan
         id: scan
         env:
           SITES: ${{ inputs.sites }}
           EXCLUDE: ${{ inputs.exclude }}
           CONCURRENCY: ${{ inputs.concurrency }}
-          OUT: ${{ github.workspace }}/site/${{ steps.theme.outputs.dir }}/cookie-scans
+          OUT: ${{ github.workspace }}/site/${{ needs.prepare.outputs.theme-dir }}/cookie-scans
+          RESULT: ${{ github.workspace }}/result
         run: |
+          mkdir -p "$RESULT/cookie-scans"
+          touch "$RESULT/changes.md"
           code=0
-          node plugin/scanner/scan.mjs --out "$OUT" --concurrency "$CONCURRENCY" --changes "$RUNNER_TEMP/changes.md" || code=$?
+          node plugin/scanner/scan.mjs --out "$OUT" --concurrency "$CONCURRENCY" --changes "$RESULT/changes.md" || code=$?
           if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
           echo "doubtful=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          mkdir -p "$OUT"
-          cd site
+          find "$OUT" -maxdepth 1 -type f -name '*.json' -exec cp {} "$RESULT/cookie-scans/" \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cookie-scans
+          path: result
+          if-no-files-found: error
+          retention-days: 1
+
+  pull-request:
+    needs: [prepare, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cookie-scans
+          path: ${{ runner.temp }}/result
+
+      - name: Take over scan files
+        id: files
+        env:
+          OUT: ${{ needs.prepare.outputs.theme-dir }}/cookie-scans
+          RESULT: ${{ runner.temp }}/result
+        run: |
+          mkdir -p "$OUT" "$RESULT/cookie-scans"
+          find "$OUT" -maxdepth 1 -type f -name '*.json' -delete
+          # Nothing but JSON: the folder is public on the site, and a PHP file in it would run there.
+          find "$RESULT/cookie-scans" -maxdepth 1 -type f -name '*.json' -exec cp {} "$OUT/" \;
           git add -A -- "$OUT"
           echo "changed=$(git diff --cached --quiet && echo false || echo true)" >> "$GITHUB_OUTPUT"
 
       - name: Import GPG key
-        if: steps.scan.outputs.changed == 'true'
+        if: steps.files.outputs.changed == 'true'
         uses: crazy-max/ghaction-import-gpg@v6
         with:
-          workdir: site
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
           git_commit_gpgsign: true
           git_user_signingkey: true
 
       - name: Open pull request
-        if: steps.scan.outputs.changed == 'true'
-        working-directory: site
+        if: steps.files.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.YARD_BOT_PAT }}
           AUTO_MERGE: ${{ inputs.auto-merge }}
+          CHANGES: ${{ runner.temp }}/result/changes.md
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh auth setup-git
           git switch -c cookiescan/update
           git commit -m 'chore: cookiescan bijgewerkt'
           git push --force origin cookiescan/update
-          gh label create cookiescan --force --description 'Automatische cookiescan'
-          printf '\n[Bekijk de scan](%s)\n' "$RUN_URL" >> "$RUNNER_TEMP/changes.md"
+          gh label create cookiescan --force --color 188987 --description 'Automatische cookiescan'
+          printf '\n[Bekijk de scan](%s)\n' "$RUN_URL" >> "$CHANGES"
           url=$(gh pr list --head cookiescan/update --state open --json url --jq '.[0].url // empty')
           if [ -n "$url" ]; then
-            gh pr edit "$url" --body-file "$RUNNER_TEMP/changes.md"
+            gh pr edit "$url" --body-file "$CHANGES"
           else
             draft=()
             # A pull request that waits for a person does not ask the team for a review by itself.
             if [ "$AUTO_MERGE" != 'true' ]; then draft=(--draft); fi
-            url=$(gh pr create "${draft[@]}" --title 'Cookiescan bijgewerkt' --body-file "$RUNNER_TEMP/changes.md" --label cookiescan --head cookiescan/update)
+            url=$(gh pr create "${draft[@]}" --title 'Cookiescan bijgewerkt' --body-file "$CHANGES" --label cookiescan --head cookiescan/update)
           fi
           if [ "$AUTO_MERGE" != 'true' ]; then exit 0; fi
+          # GitHub does not merge a draft, and an earlier run without auto-merge can have left one.
+          gh pr ready "$url"
           # GitHub needs a moment before a new pull request can be merged.
           for attempt in 1 2 3; do
             if gh pr merge "$url" --admin --rebase --delete-branch; then exit 0; fi
@@ -130,8 +199,18 @@ jobs:
           done
           exit 1
 
+      - name: Close outdated pull request
+        if: steps.files.outputs.changed == 'false' && needs.scan.outputs.doubtful == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.YARD_BOT_PAT }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          url=$(gh pr list --head cookiescan/update --state open --json url --jq '.[0].url // empty')
+          if [ -z "$url" ]; then exit 0; fi
+          gh pr close "$url" --delete-branch --comment "De [nieuwste scan]($RUN_URL) is gelijk aan de standaardbranch, dus deze wijziging is niet meer nodig."
+
       - name: Report doubtful sites
-        if: steps.scan.outputs.doubtful == 'true'
+        if: needs.scan.outputs.doubtful == 'true'
         run: |
           echo "::error::Een of meer sites konden niet goed gescand worden, zie de samenvatting."
           exit 1
